@@ -1,0 +1,2195 @@
+"""
+voice.py - real-time mic voice changer with a resizable custom overlay window,
+in-window Voice / Settings tabs, Numpad hotkeys, Media Vocoder file upload,
+and JSON saving.
+
+Default Numpad Hotkeys (strictly Numpad keys, not top-row numbers):
+  Numpad 2       Show / hide the overlay window
+  Numpad 1       Switch to Demon / Scream and toggle Scream between 70% and 200%
+  Numpad 3       Switch to Dramatic and toggle intensity between 100% and 185%
+
+Modes:
+  Glitch         bad-ping robot: ring-mod buzz, pitch shift, freezes / drop-outs / stutters
+  Robot          flat-pitch vocoder robot + packet-loss dropouts + random pitch + formant/tilt
+  Phone Guy      your natural voice through a phone line: EQ honk, compression, hiss
+  Demon / Scream whisper/sub-bass intro + blown-out clipped scream/distortion
+  Radio / CB     walkie-talkie / CB radio bandpass + squelch/static + overdrive
+  Dramatic       deep, intense confrontational voice with low-end weight & subtle grit
+  Media Vocoder  upload an audio or video file and vocode your voice to it
+
+All voice parameters, custom presets, uploaded media path, volumes, audio devices,
+window size/position, and overlay options are saved automatically to voice_settings.json.
+
+Install:  pip install sounddevice numpy scipy keyboard      (tkinter ships with Python)
+Optional: pip install soundfile   (or have ffmpeg installed for mp4/mkv/webm/mp3)
+Run:      python voice.py
+
+USE HEADPHONES or the speakers will feed back into the mic.
+To talk through it in Discord/games/Unity, set Output 2 to a virtual cable
+(e.g. VB-Cable "CABLE Input") and choose "CABLE Output" as your mic.
+"""
+
+from collections import deque
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import numpy as np
+from scipy.signal import butter, resample_poly, sosfilt
+import sounddevice as sd
+
+try:
+    import soundfile as _sf
+except ImportError:
+    _sf = None
+
+try:
+    import keyboard as _kb
+except ImportError:
+    _kb = None
+
+
+BG = "#12151d"
+PANEL = "#1a1e29"
+PANEL_ALT = "#222736"
+FG = "#e8ecf7"
+DIM = "#8c94ab"
+ACCENT = "#39ff9c"
+ACCENT_SOFT = "#25463a"
+WARN = "#ff4d6d"
+
+SETTINGS_FILE = Path(__file__).with_name("voice_settings.json")
+LEGACY_SETTINGS_FILE = Path(__file__).with_name("glitchvoice_settings.json")
+NONE_LABEL = "(none)"
+RANGE_VOLUME = (0, 300)
+
+MEDIA_FILETYPES = [
+    (
+        "Audio & Video Files",
+        "*.wav *.mp3 *.ogg *.flac *.m4a *.aac *.wma *.mp4 *.mkv *.mov *.avi *.webm",
+    ),
+    ("Audio Files", "*.wav *.mp3 *.ogg *.flac *.m4a *.aac *.wma"),
+    ("Video Files", "*.mp4 *.mkv *.mov *.avi *.webm"),
+    ("All Files", "*.*"),
+]
+
+WDA_NONE = 0x00000000
+WDA_MONITOR = 0x00000001
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def set_window_capture_hidden(hwnd: int, hidden: bool) -> None:
+    """Exclude or include a Windows top-level window in screen capture / recording."""
+    if os.name != "nt" or not hwnd:
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        user32.SetWindowDisplayAffinity.restype = ctypes.c_int
+        affinity = WDA_EXCLUDEFROMCAPTURE if hidden else WDA_NONE
+        if not user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), affinity) and hidden:
+            user32.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), WDA_MONITOR)
+    except Exception:
+        pass
+
+
+def _is_strict_numpad_event(event, target_num: int) -> bool:
+    """
+    Match ONLY physical Numpad keys (not top-row 1/2/3), regardless of NumLock state.
+    Windows scan codes: Numpad 1 = 0x4F (79), Numpad 2 = 0x50 (80), Numpad 3 = 0x51 (81).
+    """
+    if getattr(event, "event_type", None) != "down":
+        return False
+    is_keypad = bool(getattr(event, "is_keypad", False))
+    scan = getattr(event, "scan_code", None)
+    name = str(getattr(event, "name", "") or "").lower().strip()
+
+    if target_num == 1:
+        if scan == 0x4F:
+            return True
+        if is_keypad and name in ("1", "end", "num 1", "numpad 1"):
+            return True
+        return name in ("num 1", "numpad 1")
+
+    if target_num == 2:
+        if scan == 0x50:
+            return True
+        if is_keypad and name in ("2", "down", "num 2", "numpad 2"):
+            return True
+        return name in ("num 2", "numpad 2")
+
+    if target_num == 3:
+        if scan == 0x51:
+            return True
+        if is_keypad and name in ("3", "page down", "pagedown", "next", "num 3", "numpad 3"):
+            return True
+        return name in ("num 3", "numpad 3")
+
+    return False
+
+
+def load_media_audio(file_path: str, target_sr: int, max_seconds: float = 120.0):
+    """
+    Load mono float64 audio from an audio or video file at target_sr.
+    Returns (samples_1d_float64, status_message).
+    """
+    p = Path(file_path)
+    if not p.is_file():
+        return None, f"File not found: {p.name}"
+
+    samples = None
+    src_sr = None
+
+    if _sf is not None:
+        try:
+            max_frames = int(max_seconds * 48000)
+            data, sr = _sf.read(str(p), frames=max_frames, dtype="float64", always_2d=True)
+            if data.size > 0:
+                samples = np.mean(data, axis=1)
+                src_sr = int(sr)
+        except Exception:
+            samples = None
+
+    if samples is None and shutil.which("ffmpeg"):
+        tmp_wav = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp_wav = Path(tf.name)
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(p),
+                "-t",
+                str(max_seconds),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(target_sr),
+                "-f",
+                "wav",
+                str(tmp_wav),
+            ]
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=25,
+                check=False,
+            )
+            if res.returncode == 0 and tmp_wav.is_file() and tmp_wav.stat().st_size > 44:
+                if _sf is not None:
+                    data, sr = _sf.read(str(tmp_wav), dtype="float64", always_2d=True)
+                    if data.size > 0:
+                        samples = np.mean(data, axis=1)
+                        src_sr = int(sr)
+                else:
+                    import wave
+
+                    with wave.open(str(tmp_wav), "rb") as wf:
+                        sr = wf.getframerate()
+                        n_frames = wf.getnframes()
+                        raw = wf.readframes(n_frames)
+                        samp_width = wf.getsampwidth()
+                        if samp_width == 2:
+                            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+                        elif samp_width == 4:
+                            arr = np.frombuffer(raw, dtype=np.int32).astype(np.float64) / 2147483648.0
+                        else:
+                            arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+                        if arr.size > 0:
+                            samples = arr
+                            src_sr = int(sr)
+        except Exception:
+            samples = None
+        finally:
+            if tmp_wav is not None:
+                try:
+                    tmp_wav.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    if samples is None or samples.size < 64:
+        # Fallback synthetic rich carrier seeded from filename so the vocoder still runs
+        digest = hashlib.sha256(str(p.resolve()).encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:8], "little")
+        rng = np.random.default_rng(seed)
+        dur = 4.0
+        n = int(target_sr * dur)
+        t = np.arange(n, dtype=np.float64) / float(target_sr)
+        base_f = 110.0 + (seed % 90)
+        synth = (
+            0.45 * np.sin(2.0 * np.pi * base_f * t)
+            + 0.25 * np.sin(2.0 * np.pi * (base_f * 2.0) * t)
+            + 0.15 * np.sin(2.0 * np.pi * (base_f * 3.0) * t)
+            + 0.12 * rng.standard_normal(n)
+        )
+        peak = float(np.max(np.abs(synth))) or 1.0
+        return synth / peak, f"Loaded {p.name} (fallback carrier; install soundfile or ffmpeg for media decode)"
+
+    if src_sr and src_sr != target_sr and samples.size > 1:
+        g = int(np.gcd(int(src_sr), int(target_sr)))
+        samples = resample_poly(samples, int(target_sr) // g, int(src_sr) // g)
+
+    samples = samples.astype(np.float64)
+    samples = samples - np.mean(samples)
+    peak = float(np.max(np.abs(samples)))
+    if peak > 1e-6:
+        samples = samples / peak
+    return samples, f"Loaded {p.name} ({len(samples) / target_sr:.1f}s)"
+
+
+# ---------------------------------------------------------------------------
+# Voices / modes: each has sliders, defaults, and presets.
+# slider = (key, label, min, max)
+# ---------------------------------------------------------------------------
+MODE_ORDER = ["glitch", "robot", "phone", "demon", "radio", "dramatic", "media_vocoder"]
+MODES = {
+    "glitch": dict(
+        title="Glitch",
+        blurb="Bad-ping robot: buzz + pitch shift with freezes, drop-outs and stutters",
+        sliders=[
+            ("glitch", "Glitch / bad ping", 0, 200),
+            ("robot", "Robot buzz (ring-mod)", 0, 200),
+            ("pitch", "Pitch shift (semitones)", -12, 12),
+            ("crunch", "Crunch (lo-fi)", 0, 200),
+            ("echo", "Ping echo / repeat", 0, 100),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(glitch=55, robot=70, pitch=-2, crunch=40, echo=15, mix=100),
+        presets={
+            "Robot Lag": dict(glitch=55, robot=70, pitch=-2, crunch=40, echo=15, mix=100),
+            "Bad Ping": dict(glitch=75, robot=15, pitch=0, crunch=25, echo=25, mix=100),
+            "Dying": dict(glitch=140, robot=120, pitch=-5, crunch=100, echo=45, mix=100),
+            "Clean": dict(glitch=0, robot=0, pitch=0, crunch=0, echo=0, mix=100),
+        },
+    ),
+    "robot": dict(
+        title="Robot",
+        blurb="Flat-pitch vocoder robot with packet-loss dropouts, random pitch & tone tilt",
+        sliders=[
+            ("glitch", "Glitch / dropouts", 0, 200),
+            ("robot", "Robot amount (above 100 = overdriven)", 0, 200),
+            ("pitch", "Robot pitch (Hz) - lower = deeper", 60, 800),
+            ("wobble", "Random pitch (wobble + sudden jumps)", 0, 200),
+            ("crunch", "Crunch (lo-fi)", 0, 200),
+            ("tilt", "Brightness / formant tilt", -100, 100),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(glitch=55, robot=100, pitch=172, wobble=60, crunch=40, tilt=0, mix=100),
+        presets={
+            "Like the clip": dict(glitch=55, robot=100, pitch=172, wobble=60, crunch=40, tilt=0, mix=100),
+            "Robot": dict(glitch=10, robot=100, pitch=172, wobble=20, crunch=20, tilt=10, mix=100),
+            "Dying Bot": dict(glitch=150, robot=150, pitch=120, wobble=120, crunch=120, tilt=-25, mix=100),
+            "Clean": dict(glitch=0, robot=0, pitch=172, wobble=0, crunch=0, tilt=0, mix=100),
+        },
+    ),
+    "phone": dict(
+        title="Phone Guy",
+        blurb="Your natural voice through a phone line with EQ honk, compression, hiss & warmth",
+        sliders=[
+            ("phone", "Phone line (EQ + compression)", 0, 200),
+            ("noise", "Line noise (hiss)", 0, 200),
+            ("glitch", "Glitch / dropouts", 0, 200),
+            ("crunch", "Crunch (lo-fi)", 0, 200),
+            ("warmth", "Midrange / warmth boost", 0, 100),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(phone=120, noise=30, glitch=6, crunch=12, warmth=25, mix=100),
+        presets={
+            "Phone Guy": dict(phone=120, noise=30, glitch=6, crunch=12, warmth=25, mix=100),
+            "Heavy line": dict(phone=170, noise=80, glitch=30, crunch=40, warmth=45, mix=100),
+            "Light": dict(phone=70, noise=10, glitch=0, crunch=0, warmth=10, mix=100),
+            "Clean": dict(phone=0, noise=0, glitch=0, crunch=0, warmth=0, mix=100),
+        },
+    ),
+    "demon": dict(
+        title="Demon / Scream",
+        blurb="Low whisper/sub-bass intro + blown-out clipped scream & distortion",
+        sliders=[
+            ("whisper", "Whisper / low sub-pitch", 0, 200),
+            ("scream", "Blown mic / scream clip", 0, 200),
+            ("bass", "Sub / bass slam", 0, 200),
+            ("glitch", "Glitch / dropouts", 0, 200),
+            ("echo", "Cave / horror echo", 0, 100),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(whisper=85, scream=70, bass=90, glitch=25, echo=20, mix=100),
+        presets={
+            "Creepy Whisper": dict(whisper=150, scream=10, bass=120, glitch=5, echo=35, mix=100),
+            "Scream 70%": dict(whisper=85, scream=70, bass=90, glitch=25, echo=20, mix=100),
+            "Scream 200%": dict(whisper=85, scream=200, bass=175, glitch=35, echo=20, mix=100),
+            "Clean": dict(whisper=0, scream=0, bass=0, glitch=0, echo=0, mix=100),
+        },
+    ),
+    "radio": dict(
+        title="Radio / CB",
+        blurb="Two-way radio & walkie-talkie with narrow bandpass, static crackle & squelch drive",
+        sliders=[
+            ("squelch", "Radio squelch / drive", 0, 200),
+            ("static", "Static / crackle noise", 0, 200),
+            ("glitch", "Signal drop-outs", 0, 200),
+            ("crunch", "Bit / sample crunch", 0, 200),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(squelch=115, static=45, glitch=18, crunch=55, mix=100),
+        presets={
+            "Walkie-Talkie": dict(squelch=115, static=45, glitch=18, crunch=55, mix=100),
+            "Weak Signal": dict(squelch=160, static=120, glitch=75, crunch=95, mix=100),
+            "Dispatch": dict(squelch=85, static=15, glitch=4, crunch=30, mix=100),
+            "Clean": dict(squelch=0, static=0, glitch=0, crunch=0, mix=100),
+        },
+    ),
+    "dramatic": dict(
+        title="Dramatic",
+        blurb="Deep, intense confrontational voice with low-end weight, pitch drop & subtle grit",
+        sliders=[
+            ("dramatic", "Dramatic intensity / presence", 0, 200),
+            ("depth", "Deep chest / low-end weight", 0, 200),
+            ("pitch", "Pitch shift (semitones)", -10, 6),
+            ("grit", "Edge / tension grit", 0, 200),
+            ("echo", "Room / dramatic tail", 0, 100),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(dramatic=100, depth=85, pitch=-3, grit=35, echo=12, mix=100),
+        presets={
+            "Dramatic": dict(dramatic=100, depth=85, pitch=-3, grit=35, echo=12, mix=100),
+            "Confrontation": dict(dramatic=155, depth=120, pitch=-4, grit=75, echo=18, mix=100),
+            "Dark Cinema": dict(dramatic=185, depth=145, pitch=-6, grit=95, echo=28, mix=100),
+            "Clean": dict(dramatic=0, depth=0, pitch=0, grit=0, echo=0, mix=100),
+        },
+    ),
+    "media_vocoder": dict(
+        title="Media Vocoder",
+        blurb="Upload an audio or video file and vocode your live voice to its sound",
+        sliders=[
+            ("vocode", "Vocoder amount", 0, 200),
+            ("media_drive", "Uploaded media drive (%)", 20, 250),
+            ("pitch", "Pitch shift (semitones)", -12, 12),
+            ("tilt", "Brightness / formant tilt", -100, 100),
+            ("crunch", "Crunch (lo-fi)", 0, 200),
+            ("mix", "Effect mix (%)", 0, 100),
+        ],
+        defaults=dict(vocode=120, media_drive=110, pitch=0, tilt=0, crunch=15, mix=100),
+        presets={
+            "Vocoded": dict(vocode=120, media_drive=110, pitch=0, tilt=0, crunch=15, mix=100),
+            "Heavy Vocoder": dict(vocode=175, media_drive=150, pitch=-2, tilt=15, crunch=55, mix=100),
+            "Subtle Blend": dict(vocode=65, media_drive=100, pitch=0, tilt=0, crunch=0, mix=100),
+            "Clean": dict(vocode=0, media_drive=100, pitch=0, tilt=0, crunch=0, mix=100),
+        },
+    ),
+}
+
+NB = 18
+BAND_LO = 120.0
+BAND_HI = 3600.0
+OUT_LP = 3400.0
+GAIN = 6.0
+
+PH_HP = 450.0
+PH_PEAK = 820.0
+PH_PEAK_DB = 10.0
+PH_PEAK_Q = 1.8
+PH_PRES = 3900.0
+PH_PRES_DB = 3.5
+PH_PRES_Q = 1.0
+PH_LP = 6500.0
+
+
+class Voice:
+    """Pure DSP (numpy/scipy) so it can be tested without audio hardware."""
+
+    def __init__(self, sr: int, media_samples: np.ndarray | None = None):
+        self.sr = sr
+        self.rng = np.random.default_rng()
+        hi = min(BAND_HI, sr * 0.45)
+        edges = np.geomspace(BAND_LO, hi, NB + 1)
+        self.band_sos = [
+            butter(2, [edges[i], edges[i + 1]], btype="band", fs=sr, output="sos")
+            for i in range(NB)
+        ]
+        self.env_sos = butter(2, 60, btype="low", fs=sr, output="sos")
+        self.out_sos = butter(2, min(OUT_LP, sr * 0.45), btype="low", fs=sr, output="sos")
+        self.zi_an = [np.zeros((s.shape[0], 2)) for s in self.band_sos]
+        self.zi_syn = [np.zeros((s.shape[0], 2)) for s in self.band_sos]
+        self.zi_env = [np.zeros((self.env_sos.shape[0], 2)) for _ in range(NB)]
+        self.zi_out = np.zeros((self.out_sos.shape[0], 2))
+        self.cph = 0.0
+        self.uv = 0.0
+        self.gap_left = 0
+        self.freeze_left = 0
+        self.last = None
+
+        # legacy "Glitch" mode state
+        self.bg_mode = "normal"
+        self.bg_left = 0
+        self.bg_frozen = None
+        self.ps_w = max(64, int(0.04 * sr))
+        self.ps_buf = np.zeros(2 * self.ps_w)
+        self.ps_ph = 0.0
+
+        # random pitch state
+        self.f0_prev = None
+        self.drift = 0.0
+        self.drift_target = 0.0
+        self.drift_left = 0
+        self.jump_left = 0
+        self.jump_st = 0.0
+        self.rph = 0.0
+
+        # phone line state
+        self.ph_key = None
+        self.ph_sos = None
+        self.ph_zi = None
+        self.comp_gain = 1.0
+        self.hiss_sos = butter(2, [300, min(3400, sr * 0.45)], btype="band", fs=sr, output="sos")
+        self.hiss_zi = np.zeros((self.hiss_sos.shape[0], 2))
+
+        # demon / scream state
+        self.sub_sos = butter(2, min(140.0, sr * 0.4), btype="low", fs=sr, output="sos")
+        self.sub_zi = np.zeros((self.sub_sos.shape[0], 2))
+        self.whisp_sos = butter(
+            2,
+            [min(900.0, sr * 0.4), min(4800.0, sr * 0.45)],
+            btype="band",
+            fs=sr,
+            output="sos",
+        )
+        self.whisp_zi = np.zeros((self.whisp_sos.shape[0], 2))
+
+        # radio / CB state
+        self.radio_sos = butter(
+            3,
+            [max(220.0, min(520.0, sr * 0.1)), min(2650.0, sr * 0.42)],
+            btype="band",
+            fs=sr,
+            output="sos",
+        )
+        self.radio_zi = np.zeros((self.radio_sos.shape[0], 2))
+
+        # dramatic voice state
+        self.dram_chest_sos = butter(2, min(220.0, sr * 0.42), btype="low", fs=sr, output="sos")
+        self.dram_chest_zi = np.zeros((self.dram_chest_sos.shape[0], 2))
+        self.dram_pres_sos = butter(
+            2,
+            [max(300.0, min(1400.0, sr * 0.25)), min(3800.0, sr * 0.45)],
+            btype="band",
+            fs=sr,
+            output="sos",
+        )
+        self.dram_pres_zi = np.zeros((self.dram_pres_sos.shape[0], 2))
+        self.dram_env = 1.0
+
+        # media vocoder state
+        self.media_samples = (
+            media_samples.astype(np.float64)
+            if media_samples is not None and media_samples.size > 0
+            else None
+        )
+        self.media_pos = 0.0
+        self.media_ps_buf = np.zeros(2 * self.ps_w)
+        self.media_ps_ph = 0.0
+
+        # shared echo & gate state
+        self.echo_len = max(256, int(0.14 * sr))
+        self.echo_buf = np.zeros(self.echo_len)
+        self.echo_pos = 0
+        self.gate_env = 0.0
+
+    def set_media_samples(self, samples: np.ndarray | None):
+        if samples is not None and samples.size > 0:
+            self.media_samples = samples.astype(np.float64)
+        else:
+            self.media_samples = None
+        self.media_pos = 0.0
+        self.media_ps_buf.fill(0.0)
+        self.media_ps_ph = 0.0
+
+    def _next_media_chunk(self, n: int, drive_pct: float) -> np.ndarray:
+        if self.media_samples is None or self.media_samples.size == 0:
+            # Fallback rich harmonic carrier if no file is uploaded
+            t = (np.arange(n, dtype=np.float64) + self.media_pos) / float(self.sr)
+            self.media_pos = float((self.media_pos + n) % (self.sr * 1000))
+            car = (
+                0.5 * np.sin(2.0 * np.pi * 130.0 * t)
+                + 0.3 * np.sin(2.0 * np.pi * 260.0 * t)
+                + 0.2 * np.sin(2.0 * np.pi * 390.0 * t)
+            )
+            return car * (max(0.2, drive_pct) / 100.0)
+
+        m_len = self.media_samples.size
+        idx = (np.arange(n, dtype=np.float64) + self.media_pos) % m_len
+        self.media_pos = float((self.media_pos + n) % m_len)
+        i0 = np.floor(idx).astype(np.int64) % m_len
+        i1 = (i0 + 1) % m_len
+        frac = idx - np.floor(idx)
+        chunk = (1.0 - frac) * self.media_samples[i0] + frac * self.media_samples[i1]
+        gain = max(0.0, float(drive_pct)) / 100.0
+        return np.tanh(chunk * gain * 1.4)
+
+    def _pitch_shift_with_buf(self, x: np.ndarray, semis: float, buf_attr: str, ph_attr: str) -> np.ndarray:
+        W = self.ps_w
+        H = 2 * W
+        n = len(x)
+        prev_buf = getattr(self, buf_attr)
+        buf = np.concatenate([prev_buf, x])
+        setattr(self, buf_attr, buf[-H:])
+        if abs(semis) < 0.1:
+            return x
+        r = 2 ** (semis / 12.0)
+        t = np.arange(n)
+        ph = getattr(self, ph_attr)
+        d1 = (ph + (1.0 - r) * t) % W
+        d2 = (d1 + W / 2.0) % W
+        setattr(self, ph_attr, float((ph + (1.0 - r) * n) % W))
+        base = np.arange(len(buf))
+        y1 = np.interp(len(buf) - n + t - d1, base, buf)
+        y2 = np.interp(len(buf) - n + t - d2, base, buf)
+        w1 = np.sin(np.pi * d1 / W) ** 2
+        return y1 * w1 + y2 * (1.0 - w1)
+
+    def _media_vocode(self, x: np.ndarray, vocode_amt: float, drive_pct: float, pitch_semis: float, tilt: float) -> np.ndarray:
+        wet = max(0.0, min(200.0, vocode_amt)) / 100.0
+        if wet <= 0.0:
+            return x.copy()
+
+        n = len(x)
+        carrier = self._next_media_chunk(n, drive_pct)
+        if abs(pitch_semis) >= 0.1:
+            carrier = self._pitch_shift_with_buf(carrier, pitch_semis, "media_ps_buf", "media_ps_ph")
+
+        t_norm = np.linspace(-1.0, 1.0, NB)
+        band_weights = np.clip(1.0 + (tilt / 100.0) * 0.65 * t_norm, 0.25, 2.0)
+
+        voc = np.zeros(n, dtype=np.float64)
+        for i in range(NB):
+            band, self.zi_an[i] = sosfilt(self.band_sos[i], x, zi=self.zi_an[i])
+            env, self.zi_env[i] = sosfilt(self.env_sos, np.abs(band), zi=self.zi_env[i])
+            car_band, self.zi_syn[i] = sosfilt(self.band_sos[i], carrier, zi=self.zi_syn[i])
+            voc += car_band * env * band_weights[i]
+
+        voc = voc * GAIN
+        if wet > 1.0:
+            extra = wet - 1.0
+            voc = np.tanh(voc * (1.0 + 3.0 * extra)) / np.tanh(max(1.01, 1.0 + 3.0 * extra))
+            blend = 1.0
+        else:
+            blend = wet
+
+        y = x * (1.0 - blend) + voc * blend
+        y, self.zi_out = sosfilt(self.out_sos, y, zi=self.zi_out)
+        return y
+
+    # ---- shared gate & echo ----
+    def _apply_gate(self, x: np.ndarray, gate_amt: float) -> np.ndarray:
+        g = max(0.0, min(100.0, gate_amt)) / 100.0
+        if g <= 0.0:
+            return x
+        thresh = 0.002 + g * 0.045
+        rms = float(np.sqrt(np.mean(x * x)))
+        target = 1.0 if rms >= thresh else max(0.05, (rms / max(thresh, 1e-6)) ** 2)
+        self.gate_env += (0.45 if target > self.gate_env else 0.15) * (target - self.gate_env)
+        return x * self.gate_env
+
+    def _apply_echo(self, y: np.ndarray, echo_amt: float) -> np.ndarray:
+        amt = max(0.0, min(100.0, echo_amt)) / 100.0
+        if amt <= 0.0:
+            return y
+        n = len(y)
+        out = np.empty(n, dtype=np.float64)
+        feedback = 0.25 + 0.35 * amt
+        wet = 0.45 * amt
+        for i in range(n):
+            delayed = self.echo_buf[self.echo_pos]
+            out[i] = y[i] + wet * delayed
+            self.echo_buf[self.echo_pos] = np.clip(y[i] + feedback * delayed, -1.5, 1.5)
+            self.echo_pos = (self.echo_pos + 1) % self.echo_len
+        return out
+
+    # ---- phone line ----
+    @staticmethod
+    def _peaking(fs, f0, gain_db, q):
+        a_ = 10 ** (gain_db / 40)
+        w = 2 * np.pi * f0 / fs
+        al = np.sin(w) / (2 * q)
+        c = np.cos(w)
+        b = np.array([1 + al * a_, -2 * c, 1 - al * a_])
+        a = np.array([1 + al / a_, -2 * c, 1 - al / a_])
+        return np.r_[b / a[0], 1.0, a[1:] / a[0]]
+
+    def _phone_filter(self, amount, warmth=0.0):
+        extra = max(0.0, amount - 100.0) / 100.0
+        w_boost = max(0.0, min(100.0, warmth)) / 100.0
+        key = (round(extra, 2), round(w_boost, 2))
+        if key != self.ph_key:
+            hp = PH_HP * (1 + 0.35 * extra) * (1.0 - 0.15 * w_boost)
+            lp = max(2500.0, PH_LP * (1 - 0.5 * extra))
+            pk = PH_PEAK_DB + 6 * extra + 5.0 * w_boost
+            nyq = self.sr * 0.45
+            self.ph_sos = np.vstack([
+                butter(2, max(120.0, hp), btype="high", fs=self.sr, output="sos"),
+                butter(2, max(120.0, hp), btype="high", fs=self.sr, output="sos"),
+                self._peaking(self.sr, PH_PEAK, pk, PH_PEAK_Q)[None, :],
+                self._peaking(self.sr, min(PH_PRES, nyq), PH_PRES_DB, PH_PRES_Q)[None, :],
+                butter(2, min(lp, nyq), btype="low", fs=self.sr, output="sos"),
+            ])
+            if self.ph_zi is None or self.ph_zi.shape[0] != self.ph_sos.shape[0]:
+                self.ph_zi = np.zeros((self.ph_sos.shape[0], 2))
+            self.ph_key = key
+        return self.ph_sos
+
+    def phone(self, y, amount, warmth=0.0):
+        a = min(amount, 100.0) / 100.0
+        eq, self.ph_zi = sosfilt(self._phone_filter(amount, warmth), y, zi=self.ph_zi)
+        eq = y * (1 - a) + eq * a
+        lvl = float(np.sqrt(np.mean(eq * eq))) + 1e-9
+        db = 20 * np.log10(lvl)
+        thr, ratio = -26.0, 3.0
+        red = max(0.0, db - thr) * (1 - 1 / ratio)
+        target = 10 ** ((-red + 4.0 * a) / 20)
+        g0 = self.comp_gain
+        g1 = g0 + (0.6 if target < g0 else 0.15) * (target - g0)
+        self.comp_gain = g1
+        eq = eq * np.linspace(g0, g1, len(eq))
+        return np.tanh(eq * (1 + 0.6 * a)) / (1 + 0.15 * a)
+
+    def hiss(self, n, amount):
+        h, self.hiss_zi = sosfilt(self.hiss_sos, self.rng.standard_normal(n), zi=self.hiss_zi)
+        return h * (0.00012 * amount)
+
+    # ---- demon / scream ----
+    def _demon(self, x, whisper_amt, scream_amt, bass_amt):
+        w = whisper_amt / 100.0
+        s = scream_amt / 100.0
+        b = bass_amt / 100.0
+        y = x.copy()
+
+        if w > 0:
+            low_pitched = self._pitch_shift(y, -7.0 * min(w, 1.5))
+            breath, self.whisp_zi = sosfilt(self.whisp_sos, x, zi=self.whisp_zi)
+            env = np.abs(y)
+            mix_w = min(w, 1.0)
+            y = (
+                y * (1.0 - mix_w)
+                + (low_pitched * 0.75 + breath * (0.45 * min(w, 2.0) * (env + 0.08))) * mix_w
+            )
+
+        if b > 0:
+            sub, self.sub_zi = sosfilt(self.sub_sos, y, zi=self.sub_zi)
+            sub_clip = np.clip(sub * (2.5 + 8.0 * b), -1.0, 1.0)
+            y = y + sub_clip * (0.55 * b)
+
+        if s > 0:
+            drive = 1.0 + 14.0 * (s ** 1.3)
+            blown = np.clip(y * drive, -0.85, 0.85) / 0.85
+            harsh = np.sign(blown) * (np.abs(blown) ** 0.45)
+            mix_s = min(s, 1.0)
+            y = y * (1.0 - mix_s) + (0.5 * blown + 0.5 * harsh) * mix_s
+            if s > 1.0:
+                extra = s - 1.0
+                y = np.clip(y * (1.0 + 5.0 * extra), -1.0, 1.0)
+
+        return y
+
+    # ---- radio / CB ----
+    def _radio(self, x, squelch_amt, static_amt):
+        sq = max(0.0, squelch_amt) / 100.0
+        st = max(0.0, static_amt) / 100.0
+        band, self.radio_zi = sosfilt(self.radio_sos, x, zi=self.radio_zi)
+        drive = 1.0 + 5.5 * sq
+        y = np.tanh(band * drive) / np.tanh(max(drive, 1.01))
+        if st > 0:
+            crackle = self.rng.standard_normal(len(x))
+            spikes = (self.rng.random(len(x)) < min(0.08, 0.015 * st)) * self.rng.uniform(-0.35, 0.35, len(x))
+            hiss, self.hiss_zi = sosfilt(self.hiss_sos, crackle, zi=self.hiss_zi)
+            y = y + hiss * (0.004 * st) + spikes
+        return y
+
+    # ---- dramatic voice ----
+    def _dramatic(self, x, dram_amt, depth_amt, pitch_semis, grit_amt):
+        d = max(0.0, dram_amt) / 100.0
+        dp = max(0.0, depth_amt) / 100.0
+        gr = max(0.0, grit_amt) / 100.0
+
+        y = self._pitch_shift(x, float(pitch_semis))
+        chest, self.dram_chest_zi = sosfilt(self.dram_chest_sos, y, zi=self.dram_chest_zi)
+        pres, self.dram_pres_zi = sosfilt(self.dram_pres_sos, y, zi=self.dram_pres_zi)
+
+        y = y + chest * (0.65 * dp) + pres * (0.25 * min(d, 1.5))
+
+        lvl = float(np.sqrt(np.mean(y * y))) + 1e-9
+        db = 20.0 * np.log10(lvl)
+        thr = -24.0
+        red = max(0.0, db - thr) * 0.65
+        target_g = 10.0 ** ((-red + 3.0 * min(d, 1.5)) / 20.0)
+        g0 = self.dram_env
+        g1 = g0 + (0.5 if target_g < g0 else 0.15) * (target_g - g0)
+        self.dram_env = g1
+        y = y * np.linspace(g0, g1, len(y))
+
+        if gr > 0.0:
+            drive = 1.0 + 3.2 * d + 4.5 * gr
+            y = np.tanh(y * drive) / np.tanh(max(drive, 1.01))
+
+        return y
+
+    # ---- random pitch ----
+    def _random_pitch(self, w):
+        if w <= 0:
+            self.drift = self.drift_target = 0.0
+            self.jump_left = 0
+            return 0.0
+        if self.drift_left <= 0:
+            self.drift_target = self.rng.uniform(-1, 1) * 0.8 * w
+            self.drift_left = int(self.rng.integers(2, 8))
+        self.drift_left -= 1
+        self.drift += 0.3 * (self.drift_target - self.drift)
+        if self.jump_left > 0:
+            self.jump_left -= 1
+            j = self.jump_st
+        elif self.rng.random() < min(0.4, 0.025 * w):
+            self.jump_left = int(self.rng.integers(1, 4))
+            up = self.rng.random() < 0.75
+            self.jump_st = self.rng.uniform(3, 12) if up else -self.rng.uniform(2, 6)
+            j = self.jump_st
+        else:
+            j = 0.0
+        return self.drift + j
+
+    # ---- carrier ----
+    def _buzz(self, n, f0_arr):
+        k = np.arange(1, max(1, int(BAND_HI // float(f0_arr.min()))) + 1)
+        a = 1.0 / np.sqrt(k)
+        a /= np.sqrt(np.sum(a * a) / 2.0)
+        ph = self.cph + np.cumsum(f0_arr) / self.sr
+        self.cph = float(ph[-1] % 1.0)
+        return (a[:, None] * np.sin(2 * np.pi * k[:, None] * ph[None, :])).sum(0)
+
+    # ---- vocoder ----
+    def vocode(self, x, f0, wobble=0.0, tilt=0.0):
+        n = len(x)
+        xc = x - x.mean()
+        rms = float(np.sqrt(np.mean(xc * xc)))
+        zcr = float(np.mean(np.abs(np.diff(np.sign(xc)))) / 2) if n > 1 else 0.0
+        target = float(np.clip((zcr - 0.12) / 0.2, 0, 1)) if rms > 1e-4 else 0.0
+        self.uv += 0.5 * (target - self.uv)
+
+        f_now = float(np.clip(f0 * 2 ** (self._random_pitch(wobble / 100.0) / 12.0), 40.0, 1200.0))
+        f_prev = f_now if self.f0_prev is None else self.f0_prev
+        ramp = max(1, n // 4)
+        f0_arr = np.full(n, f_now)
+        f0_arr[:ramp] = np.linspace(f_prev, f_now, ramp)
+        self.f0_prev = f_now
+        carrier = (1 - self.uv) * self._buzz(n, f0_arr) + self.uv * self.rng.standard_normal(n)
+
+        t_norm = np.linspace(-1.0, 1.0, NB)
+        band_weights = np.clip(1.0 + (tilt / 100.0) * 0.65 * t_norm, 0.25, 2.0)
+
+        out = np.zeros(n)
+        for i in range(NB):
+            band, self.zi_an[i] = sosfilt(self.band_sos[i], x, zi=self.zi_an[i])
+            env, self.zi_env[i] = sosfilt(self.env_sos, np.abs(band), zi=self.zi_env[i])
+            car, self.zi_syn[i] = sosfilt(self.band_sos[i], carrier, zi=self.zi_syn[i])
+            out += car * env * band_weights[i]
+        return out * GAIN
+
+    def reset(self):
+        self.gap_left = self.freeze_left = self.jump_left = self.bg_left = 0
+        self.comp_gain = 1.0
+        self.dram_env = 1.0
+        self.gate_env = 0.0
+        self.media_pos = 0.0
+
+    # ---- shared stages ----
+    def _crunch(self, y, crunch):
+        c = crunch / 100.0
+        if c <= 0:
+            return y
+        n = len(y)
+        hold = 1 + int(round(c * 3 * self.sr / 16000))
+        if hold > 1:
+            y = np.repeat(y[::hold], hold)[:n]
+        levels = 2 ** max(3.0, 12 - 5 * c)
+        return np.round(y * levels) / levels
+
+    def _micro_glitch(self, y, glitch):
+        g = glitch / 100.0
+        if g <= 0:
+            return y
+        n = len(y)
+        if self.freeze_left > 0 and self.last is not None:
+            self.freeze_left -= 1
+            return self.last.copy()
+        mask = np.ones(n)
+        if self.gap_left > 0:
+            take = min(self.gap_left, n)
+            mask[:take] = 0
+            self.gap_left -= take
+        elif self.rng.random() < 0.025 + 0.135 * g:
+            off = int(self.rng.integers(0, n))
+            dur = int(self.sr * self.rng.uniform(0.005, 0.045) * (0.6 + 0.8 * g))
+            take = min(dur, n - off)
+            mask[off : off + take] = 0
+            self.gap_left = dur - take
+        y = y * mask
+        if self.rng.random() < 0.002 + 0.016 * g:
+            p = int(self.rng.integers(0, max(1, n - 3)))
+            y[p : p + int(self.rng.integers(1, 4))] = self.rng.choice([-1, 1]) * self.rng.uniform(0.3, 0.8)
+        if g > 0.7 and self.rng.random() < min(0.4, 0.15 * (g - 0.7) / 0.3):
+            self.freeze_left = int(self.rng.integers(1, 3))
+            self.last = y.copy()
+        return y
+
+    # ---- "Glitch" mode ----
+    def _pitch_shift(self, x, semis):
+        return self._pitch_shift_with_buf(x, semis, "ps_buf", "ps_ph")
+
+    def _ring(self, x, amount):
+        a = amount / 100.0
+        if a <= 0:
+            return x
+        n = len(x)
+        t = (np.arange(n) + self.rph) / self.sr
+        self.rph = (self.rph + n) % (self.sr * 1000)
+        carrier = np.sin(2 * np.pi * 55 * t)
+        am = min(a, 1.0)
+        extra = max(0.0, a - 1.0)
+        y = x * (1 - 0.6 * am) + x * carrier * (0.9 * am)
+        return np.tanh(y * (1 + am + 3 * extra))
+
+    def _block_glitch(self, x, glitch):
+        amt = glitch / 100.0
+        if amt <= 0:
+            self.bg_left = 0
+            return x
+        if self.bg_left > 0:
+            self.bg_left -= 1
+            return np.zeros_like(x) if self.bg_mode == "drop" else self.bg_frozen.copy()
+        if self.rng.random() < min(0.7, 0.04 + 0.22 * amt):
+            self.bg_mode = str(self.rng.choice(["freeze", "drop", "stutter", "stutter"]))
+            self.bg_left = int(self.rng.integers(1, int(2 + 3 * min(amt, 1.6)) + 1))
+            if self.bg_mode == "stutter":
+                q = max(1, len(x) // 4)
+                self.bg_frozen = np.tile(x[:q], 4)[: len(x)].copy()
+            elif self.bg_mode == "freeze":
+                self.bg_frozen = x.copy()
+            return np.zeros_like(x) if self.bg_mode == "drop" else self.bg_frozen.copy()
+        if self.rng.random() < 0.15 * min(amt, 2.0):
+            x = x * (self.rng.random(len(x)) > 0.25 * min(amt, 1.5))
+        if self.rng.random() < 0.03 * min(amt, 2.0):
+            x = x.copy()
+            pos = int(self.rng.integers(0, len(x)))
+            x[pos : pos + 8] += self.rng.uniform(-0.4, 0.4)
+        return x
+
+    # ---- "Robot" mode ----
+    def _robot_voice(self, x, robot, f0, wobble, tilt=0.0):
+        n = len(x)
+        wet = min(robot, 100.0) / 100.0
+        extra = max(0.0, robot - 100.0) / 100.0
+        if wet <= 0:
+            return x
+        y = x * (1 - wet) + self.vocode(x, f0, wobble, tilt=tilt) * wet
+        if extra > 0:
+            t = (np.arange(n) + self.rph) / self.sr
+            self.rph = (self.rph + n) % (self.sr * 1000)
+            ring = y * np.sin(2 * np.pi * 70 * t)
+            y = y * (1 - 0.5 * extra) + ring * (0.7 * extra)
+            y = np.tanh(y * (1 + 4 * extra)) / np.tanh(1 + 4 * extra) * 0.8
+        y, self.zi_out = sosfilt(self.out_sos, y, zi=self.zi_out)
+        return y
+
+    def process(self, x, mode, p, global_opts=None):
+        x = x.astype(np.float64)
+        n = len(x)
+        g_opts = global_opts or {}
+        gated = self._apply_gate(x, g_opts.get("noise_gate", 0.0))
+
+        if mode == "glitch":
+            y = self._pitch_shift(gated, p.get("pitch", 0))
+            y = self._ring(y, p.get("robot", 0))
+            y = self._crunch(y, p.get("crunch", 0))
+            y = self._block_glitch(y, p.get("glitch", 0))
+            y = self._apply_echo(y, p.get("echo", 0))
+        elif mode == "phone":
+            y = gated
+            if p.get("phone", 0) > 0:
+                y = self.phone(y, p["phone"], warmth=p.get("warmth", 0))
+            if p.get("noise", 0) > 0:
+                y = y + self.hiss(n, p["noise"])
+            y = self._crunch(y, p.get("crunch", 0))
+            y = self._micro_glitch(y, p.get("glitch", 0))
+        elif mode == "demon":
+            y = self._demon(
+                gated,
+                p.get("whisper", 0),
+                p.get("scream", 0),
+                p.get("bass", 0),
+            )
+            y = self._micro_glitch(y, p.get("glitch", 0))
+            y = self._apply_echo(y, p.get("echo", 0))
+        elif mode == "radio":
+            y = self._radio(gated, p.get("squelch", 100), p.get("static", 0))
+            y = self._crunch(y, p.get("crunch", 0))
+            y = self._micro_glitch(y, p.get("glitch", 0))
+        elif mode == "dramatic":
+            y = self._dramatic(
+                gated,
+                p.get("dramatic", 100),
+                p.get("depth", 85),
+                p.get("pitch", -3),
+                p.get("grit", 35),
+            )
+            y = self._apply_echo(y, p.get("echo", 0))
+        elif mode == "media_vocoder":
+            y = self._media_vocode(
+                gated,
+                p.get("vocode", 120),
+                p.get("media_drive", 110),
+                p.get("pitch", 0),
+                p.get("tilt", 0),
+            )
+            y = self._crunch(y, p.get("crunch", 0))
+        else:
+            y = self._robot_voice(
+                gated,
+                p.get("robot", 0),
+                p.get("pitch", 172),
+                p.get("wobble", 0),
+                tilt=p.get("tilt", 0),
+            )
+            y = self._crunch(y, p.get("crunch", 0))
+            y = self._micro_glitch(y, p.get("glitch", 0))
+
+        mix = max(0.0, min(100.0, p.get("mix", 100.0))) / 100.0
+        blended = gated * (1.0 - mix) + y * mix
+        drive = max(0.2, min(3.0, float(g_opts.get("master_drive", 1.1))))
+        return blended * drive
+
+
+class Engine:
+    """Audio stream wrapper."""
+
+    def __init__(self):
+        self.cfg = ("robot", dict(MODES["robot"]["defaults"]))
+        self.global_opts = {"noise_gate": 0.0, "master_drive": 1.1}
+        self.media_path: str = ""
+        self.media_samples: np.ndarray | None = None
+        self.volume = 90.0
+        self.volume2 = 90.0
+        self.bypass = False
+        self.level = 0.0
+        self.stream = None
+        self.stream2 = None
+        self.ring = deque(maxlen=6)
+        self.voice = None
+
+    def load_media_file(self, path: str) -> tuple[bool, str]:
+        sr = self.voice.sr if self.voice is not None else 16000
+        samples, msg = load_media_audio(path, sr)
+        if samples is None:
+            return False, msg
+        self.media_path = path
+        self.media_samples = samples
+        if self.voice is not None:
+            self.voice.set_media_samples(samples)
+        return True, msg
+
+    def _callback(self, indata, outdata, frames, time_info, status):
+        x = indata[:, 0].astype(np.float32)
+        self.level = float(np.sqrt(np.mean(x * x)))
+        if self.bypass:
+            y = x
+        else:
+            mode, p = self.cfg
+            y = self.voice.process(x, mode, p, self.global_opts)
+        y = np.tanh(y).astype(np.float32)
+        outdata[:, 0] = np.clip(y * (self.volume / 100.0), -1.0, 1.0)
+        if self.stream2 is not None:
+            self.ring.append(y)
+
+    def _callback2(self, outdata, frames, time_info, status):
+        if self.ring:
+            y = self.ring.popleft()
+            if len(y) != frames:
+                y = np.pad(y, (0, max(0, frames - len(y))))[:frames]
+            outdata[:, 0] = np.clip(y * (self.volume2 / 100.0), -1.0, 1.0)
+        else:
+            outdata[:] = 0
+
+    def start(self, in_dev, out_dev, out2_dev=None):
+        last_err = None
+        for sr in (16000, 44100, 48000):
+            block = int(sr * 0.032)
+            try:
+                media_for_sr = None
+                if self.media_path:
+                    loaded, _msg = load_media_audio(self.media_path, sr)
+                    media_for_sr = loaded
+                elif self.media_samples is not None:
+                    media_for_sr = self.media_samples
+                self.media_samples = media_for_sr
+                self.voice = Voice(sr, media_samples=media_for_sr)
+                self.ring.clear()
+                self.stream2 = None
+                if out2_dev is not None:
+                    try:
+                        s2 = sd.OutputStream(
+                            samplerate=sr,
+                            blocksize=block,
+                            channels=1,
+                            dtype="float32",
+                            device=out2_dev,
+                            callback=self._callback2,
+                        )
+                    except Exception as e2:
+                        raise RuntimeError(f"Output 2 failed at {sr} Hz: {e2}")
+                    self.stream2 = s2
+                self.stream = sd.Stream(
+                    samplerate=sr,
+                    blocksize=block,
+                    channels=1,
+                    dtype="float32",
+                    device=(in_dev, out_dev),
+                    callback=self._callback,
+                )
+                self.stream.start()
+                if self.stream2 is not None:
+                    self.stream2.start()
+                return
+            except Exception as e:
+                last_err = e
+                self.stop()
+        raise last_err
+
+    def stop(self):
+        for attr in ("stream", "stream2"):
+            s = getattr(self, attr)
+            setattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.stop()
+                    s.close()
+                except Exception:
+                    pass
+        self.ring.clear()
+        self.level = 0.0
+
+    @property
+    def running(self):
+        return self.stream is not None
+
+
+class App(tk.Tk):
+    DEFAULT_W = 540
+    DEFAULT_H = 740
+    MIN_W = 450
+    MIN_H = 550
+
+    def __init__(self):
+        super().__init__()
+        self.title("Voice Overlay")
+        self.overrideredirect(True)
+        self.configure(bg=BG, highlightbackground="#2d3448", highlightthickness=1)
+        self.resizable(True, True)
+        self.minsize(self.MIN_W, self.MIN_H)
+
+        self.engine = Engine()
+        self.in_map, self.out_map = {}, {}
+        self.sliders = {}
+        self.mode_btns = {}
+        self.voice_menu_btns = {}
+        self._save_job = None
+        self._drag_x = 0
+        self._drag_y = 0
+        self._resize_start_x = 0
+        self._resize_start_y = 0
+        self._resize_start_w = self.DEFAULT_W
+        self._resize_start_h = self.DEFAULT_H
+        self._key_hook = None
+        self._custom_hotkey_hook = None
+        self._active_tab = "voice"  # "voice" or "settings"
+
+        saved = self._load()
+        self.custom_presets = {
+            m: dict(saved.get("custom_presets", {}).get(m, {})) for m in MODE_ORDER
+        }
+        self.values = {
+            m: {**MODES[m]["defaults"], **saved.get("modes", {}).get(m, {})}
+            for m in MODE_ORDER
+        }
+        start_mode = saved.get("mode", "media_vocoder")
+        self.mode_var = tk.StringVar(value=start_mode if start_mode in MODES else "media_vocoder")
+        self.engine.volume = float(saved.get("vol1", 90))
+        self.engine.volume2 = float(saved.get("vol2", 90))
+        self.engine.global_opts["noise_gate"] = float(saved.get("noise_gate", 0))
+        self.engine.global_opts["master_drive"] = float(saved.get("master_drive_pct", 110)) / 100.0
+        self._master_drive_pct = float(saved.get("master_drive_pct", 110))
+
+        saved_media = str(saved.get("media_file", "") or "")
+        self.media_status_text = "No audio or video uploaded yet"
+        if saved_media and Path(saved_media).is_file():
+            ok, msg = self.engine.load_media_file(saved_media)
+            self.media_status_text = msg if ok else "No audio or video uploaded yet"
+
+        self.overlay_topmost = bool(saved.get("overlay_topmost", True))
+        self.hide_from_capture = bool(saved.get("hide_from_capture", False))
+        self.overlay_opacity = float(saved.get("overlay_opacity", 98))
+        raw_hk = str(saved.get("toggle_hotkey", "numpad 2")).strip()
+        if raw_hk.lower() in ("", "2", "num 2"):
+            raw_hk = "numpad 2"
+        self.toggle_hotkey_str = raw_hk
+        self._saved_in_label = str(saved.get("in_device", ""))
+        self._saved_out1_label = str(saved.get("out1_device", ""))
+        self._saved_out2_label = str(saved.get("out2_device", NONE_LABEL))
+
+        self._style()
+        self._build()
+        self.refresh_devices()
+        self._apply_overlay_settings(save=False)
+        self._select_mode()
+        self._switch_window_tab(self._active_tab)
+        self._bind_hotkeys()
+
+        win_size = saved.get("window_size")
+        w, h = self.DEFAULT_W, self.DEFAULT_H
+        if isinstance(win_size, (list, tuple)) and len(win_size) == 2:
+            try:
+                w = max(self.MIN_W, int(win_size[0]))
+                h = max(self.MIN_H, int(win_size[1]))
+            except Exception:
+                w, h = self.DEFAULT_W, self.DEFAULT_H
+
+        win_pos = saved.get("window_pos")
+        if isinstance(win_pos, (list, tuple)) and len(win_pos) == 2:
+            try:
+                self.geometry(f"{w}x{h}+{int(win_pos[0])}+{int(win_pos[1])}")
+            except Exception:
+                self.geometry(f"{w}x{h}")
+        else:
+            self.geometry(f"{w}x{h}")
+
+        self.bind("<Configure>", self._on_window_configure)
+        self._tick_job = self.after(40, self._tick)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    # ---------- global Numpad hotkeys ----------
+    def _bind_hotkeys(self):
+        if _kb is None:
+            return
+        if self._key_hook is not None:
+            try:
+                _kb.unhook(self._key_hook)
+            except Exception:
+                pass
+            self._key_hook = None
+        if self._custom_hotkey_hook is not None:
+            try:
+                _kb.remove_hotkey(self._custom_hotkey_hook)
+            except Exception:
+                pass
+            self._custom_hotkey_hook = None
+
+        combo = (self.toggle_hotkey_str or "numpad 2").strip().lower()
+        use_default_numpad2 = combo in ("numpad 2", "num 2", "numpad2", "num2")
+
+        def _on_key_event(event):
+            if _is_strict_numpad_event(event, 1):
+                self.after(0, self.toggle_demon_scream_70_200)
+            elif _is_strict_numpad_event(event, 3):
+                self.after(0, self.toggle_dramatic_100_185)
+            elif use_default_numpad2 and _is_strict_numpad_event(event, 2):
+                self.after(0, self.toggle_window)
+
+        try:
+            self._key_hook = _kb.hook(_on_key_event, suppress=False)
+        except Exception:
+            self._key_hook = None
+
+        if not use_default_numpad2 and combo:
+            try:
+                self._custom_hotkey_hook = _kb.add_hotkey(
+                    combo, lambda: self.after(0, self.toggle_window), suppress=False
+                )
+            except Exception:
+                self._custom_hotkey_hook = None
+
+    def toggle_demon_scream_70_200(self):
+        """Numpad 1: select Demon / Scream and toggle scream between 70% and 200%."""
+        if self.mode_var.get() != "demon":
+            self._set_mode("demon")
+
+        cur_scream = float(self.values["demon"].get("scream", 70))
+        new_scream = 70.0 if cur_scream >= 135.0 else 200.0
+        self.values["demon"]["scream"] = new_scream
+        if "scream" in self.sliders:
+            self.sliders["scream"].set(new_scream)
+
+        self.engine.cfg = ("demon", self.values["demon"])
+        if self._active_tab == "voice":
+            self.header_title.config(text=f"VOICE  •  DEMON ({int(new_scream)}%)")
+        if hasattr(self, "save_status_lbl"):
+            self.save_status_lbl.config(
+                text=f"Numpad 1: Demon Scream -> {int(new_scream)}%", fg=ACCENT
+            )
+        self._touch()
+
+    def toggle_dramatic_100_185(self):
+        """Numpad 3: select Dramatic and toggle intensity between 100% and 185%."""
+        if self.mode_var.get() != "dramatic":
+            self._set_mode("dramatic")
+
+        cur_dram = float(self.values["dramatic"].get("dramatic", 100))
+        new_dram = 100.0 if cur_dram >= 145.0 else 185.0
+        self.values["dramatic"]["dramatic"] = new_dram
+        if "dramatic" in self.sliders:
+            self.sliders["dramatic"].set(new_dram)
+
+        self.engine.cfg = ("dramatic", self.values["dramatic"])
+        if self._active_tab == "voice":
+            self.header_title.config(text=f"VOICE  •  DRAMATIC ({int(new_dram)}%)")
+        if hasattr(self, "save_status_lbl"):
+            self.save_status_lbl.config(
+                text=f"Numpad 3: Dramatic -> {int(new_dram)}%", fg=ACCENT
+            )
+        self._touch()
+
+    def upload_media_file(self):
+        """Open a file picker for an audio or video file and load it into Media Vocoder."""
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="Select Audio or Video File for Vocoding",
+            filetypes=MEDIA_FILETYPES,
+        )
+        if not chosen:
+            return
+        ok, msg = self.engine.load_media_file(chosen)
+        if not ok:
+            messagebox.showerror("Media Load Error", msg, parent=self)
+            return
+        self.media_status_text = msg
+        if hasattr(self, "media_info_lbl") and self.media_info_lbl.winfo_exists():
+            self.media_info_lbl.config(text=msg, fg=ACCENT)
+        if self.mode_var.get() != "media_vocoder":
+            self._set_mode("media_vocoder")
+        self._touch()
+
+    def open_window(self):
+        if not self.winfo_exists():
+            return
+        if not self.winfo_viewable():
+            self.deiconify()
+            self.overrideredirect(True)
+        self._apply_overlay_settings(save=False)
+        self.lift()
+        self.attributes("-topmost", True)
+        if not self.overlay_topmost:
+            self.after(150, lambda: self.winfo_exists() and self.attributes("-topmost", False))
+        self.focus_force()
+
+    def hide_window(self):
+        self._save()
+        self.withdraw()
+
+    def toggle_window(self):
+        if self.winfo_exists() and self.winfo_viewable():
+            self.hide_window()
+        else:
+            self.open_window()
+
+    # ---------- persistence ----------
+    def _load(self):
+        for path in (SETTINGS_FILE, LEGACY_SETTINGS_FILE):
+            try:
+                if path.is_file():
+                    return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+        return {}
+
+    def _touch(self):
+        if self._save_job is not None:
+            self.after_cancel(self._save_job)
+        self._save_job = self.after(500, self._save)
+
+    def _collect_state(self):
+        try:
+            pos = [int(self.winfo_x()), int(self.winfo_y())]
+            size = [int(self.winfo_width()), int(self.winfo_height())]
+        except Exception:
+            pos = None
+            size = None
+        return {
+            "mode": self.mode_var.get(),
+            "modes": self.values,
+            "custom_presets": self.custom_presets,
+            "media_file": self.engine.media_path,
+            "vol1": self.engine.volume,
+            "vol2": self.engine.volume2,
+            "noise_gate": self.engine.global_opts.get("noise_gate", 0.0),
+            "master_drive_pct": self._master_drive_pct,
+            "overlay_topmost": self.overlay_topmost,
+            "hide_from_capture": self.hide_from_capture,
+            "overlay_opacity": self.overlay_opacity,
+            "toggle_hotkey": self.toggle_hotkey_str,
+            "in_device": self.in_box.get() if hasattr(self, "in_box") else self._saved_in_label,
+            "out1_device": self.out_box.get() if hasattr(self, "out_box") else self._saved_out1_label,
+            "out2_device": self.out2_box.get() if hasattr(self, "out2_box") else self._saved_out2_label,
+            "window_pos": pos,
+            "window_size": size,
+        }
+
+    def _save(self):
+        self._save_job = None
+        data = self._collect_state()
+        try:
+            tmp = SETTINGS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp.replace(SETTINGS_FILE)
+        except OSError:
+            pass
+
+    def save_now(self):
+        if self._save_job is not None:
+            self.after_cancel(self._save_job)
+            self._save_job = None
+        self._save()
+        if hasattr(self, "save_status_lbl"):
+            self.save_status_lbl.config(text=f"Saved to {SETTINGS_FILE.name}", fg=ACCENT)
+
+    # ---------- look, drag & resize ----------
+    def _style(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(
+            "TCombobox",
+            fieldbackground=PANEL,
+            background=PANEL,
+            foreground=FG,
+            arrowcolor=ACCENT,
+            bordercolor=PANEL,
+        )
+        s.map(
+            "TCombobox",
+            fieldbackground=[("readonly", PANEL)],
+            foreground=[("readonly", FG)],
+        )
+        self.option_add("*TCombobox*Listbox.background", PANEL)
+        self.option_add("*TCombobox*Listbox.foreground", FG)
+
+    def _label(self, parent, text, dim=False, size=10, bold=False):
+        return tk.Label(
+            parent,
+            text=text,
+            bg=parent["bg"],
+            fg=DIM if dim else FG,
+            font=("Segoe UI", size, "bold" if bold else "normal"),
+        )
+
+    def _start_drag(self, event):
+        self._drag_x = event.x_root - self.winfo_x()
+        self._drag_y = event.y_root - self.winfo_y()
+
+    def _do_drag(self, event):
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        self.geometry(f"+{x}+{y}")
+        self._touch()
+
+    def _start_resize(self, event):
+        self._resize_start_x = event.x_root
+        self._resize_start_y = event.y_root
+        self._resize_start_w = self.winfo_width()
+        self._resize_start_h = self.winfo_height()
+
+    def _do_resize(self, event):
+        new_w = max(self.MIN_W, self._resize_start_w + (event.x_root - self._resize_start_x))
+        new_h = max(self.MIN_H, self._resize_start_h + (event.y_root - self._resize_start_y))
+        self.geometry(f"{new_w}x{new_h}")
+        self._touch()
+
+    def _on_window_configure(self, event):
+        if event.widget is not self:
+            return
+        inner_w = max(360, event.width - 36)
+        if hasattr(self, "voice_canvas") and hasattr(self, "voice_win_id"):
+            self.voice_canvas.itemconfigure(self.voice_win_id, width=inner_w)
+        if hasattr(self, "settings_canvas") and hasattr(self, "settings_win_id"):
+            self.settings_canvas.itemconfigure(self.settings_win_id, width=inner_w)
+
+    def _apply_overlay_settings(self, save=True):
+        self.attributes("-topmost", bool(self.overlay_topmost))
+        alpha = max(0.35, min(1.0, float(self.overlay_opacity) / 100.0))
+        try:
+            self.attributes("-alpha", alpha)
+        except Exception:
+            pass
+        try:
+            self.update_idletasks()
+            set_window_capture_hidden(int(self.winfo_id()), bool(self.hide_from_capture))
+        except Exception:
+            pass
+        if save:
+            self._touch()
+
+    def _build(self):
+        pad = dict(padx=14)
+
+        # Custom draggable overlay title bar with Voice & Settings tabs
+        tbar = tk.Frame(self, bg="#0d1017", height=40)
+        tbar.pack(fill="x")
+        tbar.pack_propagate(False)
+        tbar.bind("<ButtonPress-1>", self._start_drag)
+        tbar.bind("<B1-Motion>", self._do_drag)
+
+        title_lbl = tk.Label(
+            tbar,
+            text="  OVERLAY VOICE",
+            bg="#0d1017",
+            fg=FG,
+            font=("Segoe UI", 9, "bold"),
+        )
+        title_lbl.pack(side="left", padx=(6, 10))
+        title_lbl.bind("<ButtonPress-1>", self._start_drag)
+        title_lbl.bind("<B1-Motion>", self._do_drag)
+
+        self.voice_tab_btn = tk.Button(
+            tbar,
+            text="Voice",
+            command=lambda: self._switch_window_tab("voice"),
+            bg=ACCENT,
+            fg="#000",
+            activebackground=ACCENT,
+            activeforeground="#000",
+            relief="flat",
+            padx=12,
+            pady=3,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.voice_tab_btn.pack(side="left", padx=(0, 5), pady=5)
+
+        self.settings_tab_btn = tk.Button(
+            tbar,
+            text="Settings",
+            command=lambda: self._switch_window_tab("settings"),
+            bg=PANEL,
+            fg=FG,
+            activebackground=PANEL_ALT,
+            activeforeground=FG,
+            relief="flat",
+            padx=12,
+            pady=3,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.settings_tab_btn.pack(side="left", pady=5)
+
+        btn_close = tk.Button(
+            tbar,
+            text="✕",
+            command=self._close,
+            bg="#0d1017",
+            fg=DIM,
+            activebackground=WARN,
+            activeforeground="#fff",
+            relief="flat",
+            width=4,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        btn_close.pack(side="right")
+
+        btn_hide = tk.Button(
+            tbar,
+            text="—",
+            command=self.hide_window,
+            bg="#0d1017",
+            fg=DIM,
+            activebackground=PANEL,
+            activeforeground=FG,
+            relief="flat",
+            width=4,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        btn_hide.pack(side="right")
+
+        # Header + live status
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", pady=(8, 2), **pad)
+        self.header_title = self._label(head, "VOICE CHANGER", size=16, bold=True)
+        self.header_title.pack(side="left")
+        self.status = self._label(head, "● stopped", dim=True)
+        self.status.pack(side="right")
+
+        # Quick voice selector bar
+        mbar = tk.Frame(self, bg=BG)
+        mbar.pack(fill="x", pady=(4, 4), **pad)
+        for idx, m in enumerate(MODE_ORDER):
+            b = tk.Button(
+                mbar,
+                text=MODES[m]["title"],
+                command=lambda mode=m: self._set_mode(mode),
+                bg=PANEL,
+                fg=FG,
+                relief="flat",
+                padx=8,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+                cursor="hand2",
+            )
+            b.grid(row=idx // 4, column=idx % 4, padx=(0, 5), pady=(0, 4), sticky="ew")
+            self.mode_btns[m] = b
+        for c in range(4):
+            mbar.columnconfigure(c, weight=1)
+
+        # Container for in-window tabs ("voice" and "settings")
+        self.body_container = tk.Frame(self, bg=BG)
+        self.body_container.pack(fill="both", expand=True)
+
+        self.voice_page = tk.Frame(self.body_container, bg=BG)
+        self.settings_page = tk.Frame(self.body_container, bg=BG)
+
+        self._build_voice_page(self.voice_page)
+        self._build_settings_page(self.settings_page)
+
+        # Shared meter + START/STOP + Bypass + Resize Grip footer
+        mf = tk.Frame(self, bg=BG)
+        mf.pack(fill="x", pady=(2, 4), **pad)
+        self._label(mf, "Mic level", dim=True, size=9).pack(anchor="w")
+        self.meter = tk.Canvas(mf, height=12, bg=PANEL, highlightthickness=0)
+        self.meter.pack(fill="x")
+
+        bf = tk.Frame(self, bg=BG)
+        bf.pack(fill="x", pady=(4, 10), **pad)
+        self.start_btn = tk.Button(
+            bf,
+            text="START",
+            command=self.toggle,
+            bg=ACCENT,
+            fg="#000",
+            relief="flat",
+            font=("Segoe UI", 11, "bold"),
+            width=12,
+            pady=5,
+            cursor="hand2",
+        )
+        self.start_btn.pack(side="left")
+
+        tk.Button(
+            bf,
+            text="Save",
+            command=self.save_now,
+            bg=PANEL,
+            fg=ACCENT,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+
+        grip = tk.Label(
+            bf,
+            text="◢",
+            bg=BG,
+            fg=DIM,
+            font=("Segoe UI", 11, "bold"),
+            cursor="size_nw_se",
+        )
+        grip.pack(side="right", padx=(8, 0), anchor="s")
+        grip.bind("<ButtonPress-1>", self._start_resize)
+        grip.bind("<B1-Motion>", self._do_resize)
+
+        self.bypass_var = tk.BooleanVar()
+        tk.Checkbutton(
+            bf,
+            text="Bypass",
+            variable=self.bypass_var,
+            command=lambda: setattr(self.engine, "bypass", self.bypass_var.get()),
+            bg=BG,
+            fg=FG,
+            selectcolor=PANEL,
+            activebackground=BG,
+            activeforeground=FG,
+            font=("Segoe UI", 9),
+        ).pack(side="right")
+
+    def _build_voice_page(self, parent):
+        self.voice_canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        vbar = tk.Scrollbar(parent, orient="vertical", command=self.voice_canvas.yview)
+        inner = tk.Frame(self.voice_canvas, bg=BG)
+        inner.bind(
+            "<Configure>",
+            lambda _e: self.voice_canvas.configure(scrollregion=self.voice_canvas.bbox("all")),
+        )
+        self.voice_win_id = self.voice_canvas.create_window(
+            (0, 0), window=inner, anchor="nw", width=self.DEFAULT_W - 36
+        )
+        self.voice_canvas.configure(yscrollcommand=vbar.set)
+        self.voice_canvas.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        vbar.pack(side="right", fill="y", padx=(0, 4))
+
+        def _on_wheel(event):
+            active_canvas = (
+                self.settings_canvas if self._active_tab == "settings" else self.voice_canvas
+            )
+            active_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.bind_all("<MouseWheel>", _on_wheel, add="+")
+
+        self.mode_frame = tk.Frame(inner, bg=PANEL)
+        self.mode_frame.pack(fill="x", pady=(4, 6), ipadx=6, ipady=6)
+
+        cond = tk.Frame(inner, bg=PANEL)
+        cond.pack(fill="x", pady=(0, 6), ipadx=6, ipady=4)
+        self._label(cond, "Voice Conditioning & Output", size=9, bold=True).pack(
+            anchor="w", padx=10, pady=(4, 2)
+        )
+        self.s_gate = self._slider(
+            cond, "Noise gate threshold", 0, 100, self._set_gate, compact=True
+        )
+        self.s_gate.set(self.engine.global_opts.get("noise_gate", 0.0))
+
+        self.s_drive = self._slider(
+            cond, "Voice drive / saturation (%)", 40, 220, self._set_drive, compact=True
+        )
+        self.s_drive.set(self._master_drive_pct)
+
+        vol = tk.Frame(inner, bg=PANEL)
+        vol.pack(fill="x", pady=(0, 6), ipadx=6, ipady=4)
+        self.s_vol = self._slider(
+            vol, "Output 1 volume (headphones)", *RANGE_VOLUME, self._set_vol, compact=True
+        )
+        self.s_vol.set(self.engine.volume)
+        self.s_vol2 = self._slider(
+            vol, "Output 2 volume (virtual cable)", *RANGE_VOLUME, self._set_vol2, compact=True
+        )
+        self.s_vol2.set(self.engine.volume2)
+
+    def _build_settings_page(self, parent):
+        self.settings_canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        vbar = tk.Scrollbar(parent, orient="vertical", command=self.settings_canvas.yview)
+        inner = tk.Frame(self.settings_canvas, bg=BG)
+        inner.bind(
+            "<Configure>",
+            lambda _e: self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all")),
+        )
+        self.settings_win_id = self.settings_canvas.create_window(
+            (0, 0), window=inner, anchor="nw", width=self.DEFAULT_W - 36
+        )
+        self.settings_canvas.configure(yscrollcommand=vbar.set)
+        self.settings_canvas.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        vbar.pack(side="right", fill="y", padx=(0, 4))
+
+        vsel = tk.Frame(inner, bg=PANEL)
+        vsel.pack(fill="x", pady=(4, 6), padx=2, ipadx=10, ipady=8)
+        self._label(vsel, "Select Voice", size=10, bold=True).pack(anchor="w", pady=(0, 4))
+        grid = tk.Frame(vsel, bg=PANEL)
+        grid.pack(fill="x")
+        for idx, m in enumerate(MODE_ORDER):
+            btn = tk.Button(
+                grid,
+                text=f"{MODES[m]['title']}",
+                command=lambda mode=m: self._set_mode(mode),
+                bg=PANEL_ALT,
+                fg=FG,
+                relief="flat",
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+            )
+            btn.grid(row=idx // 3, column=idx % 3, padx=3, pady=3, sticky="ew")
+            self.voice_menu_btns[m] = btn
+        for c in range(3):
+            grid.columnconfigure(c, weight=1)
+
+        ov = tk.Frame(inner, bg=PANEL)
+        ov.pack(fill="x", pady=(0, 6), padx=2, ipadx=10, ipady=8)
+        self._label(ov, "Overlay Window & Numpad Hotkeys", size=10, bold=True).pack(
+            anchor="w", pady=(0, 4)
+        )
+        self._label(
+            ov,
+            "• Numpad 2 (not key 2): Show / Hide overlay window\n"
+            "• Numpad 1 (not key 1): Toggle Demon Scream 70% ↔ 200%\n"
+            "• Numpad 3 (not key 3): Toggle Dramatic 100% ↔ 185%",
+            dim=True,
+            size=8,
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.topmost_var = tk.BooleanVar(value=self.overlay_topmost)
+        tk.Checkbutton(
+            ov,
+            text="Keep overlay window above other windows (Always on Top)",
+            variable=self.topmost_var,
+            command=self._on_overlay_toggle,
+            bg=PANEL,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=PANEL,
+            activeforeground=FG,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=1)
+
+        self.capture_var = tk.BooleanVar(value=self.hide_from_capture)
+        tk.Checkbutton(
+            ov,
+            text="Hide overlay window from screen capture / recording",
+            variable=self.capture_var,
+            command=self._on_overlay_toggle,
+            bg=PANEL,
+            fg=FG,
+            selectcolor=BG,
+            activebackground=PANEL,
+            activeforeground=FG,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=1)
+
+        self.s_opacity = self._slider(
+            ov, "Overlay opacity (%)", 35, 100, self._set_opacity, compact=True
+        )
+        self.s_opacity.set(self.overlay_opacity)
+
+        hk_row = tk.Frame(ov, bg=PANEL)
+        hk_row.pack(fill="x", pady=(6, 0))
+        self._label(hk_row, "Window toggle key:", dim=True, size=9).pack(side="left")
+        self.hotkey_entry = tk.Entry(
+            hk_row,
+            bg=BG,
+            fg=FG,
+            insertbackground=ACCENT,
+            relief="flat",
+            width=16,
+            font=("Segoe UI", 9),
+        )
+        self.hotkey_entry.insert(0, self.toggle_hotkey_str)
+        self.hotkey_entry.pack(side="left", padx=6)
+        tk.Button(
+            hk_row,
+            text="Apply",
+            command=self._apply_hotkey_setting,
+            bg=PANEL_ALT,
+            fg=ACCENT,
+            relief="flat",
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        dev = tk.Frame(inner, bg=PANEL)
+        dev.pack(fill="x", pady=(0, 6), padx=2, ipadx=10, ipady=8)
+        self._label(dev, "Audio Devices", size=10, bold=True).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 4)
+        )
+        self._label(dev, "Microphone", dim=True, size=9).grid(
+            row=1, column=0, sticky="w", padx=6
+        )
+        self.in_box = ttk.Combobox(dev, state="readonly", width=46)
+        self.in_box.grid(row=2, column=0, padx=6, pady=(0, 6), sticky="ew")
+        self.in_box.bind("<<ComboboxSelected>>", lambda _e: self._touch())
+
+        self._label(dev, "Output 1 (headphones)", dim=True, size=9).grid(
+            row=3, column=0, sticky="w", padx=6
+        )
+        self.out_box = ttk.Combobox(dev, state="readonly", width=46)
+        self.out_box.grid(row=4, column=0, padx=6, pady=(0, 6), sticky="ew")
+        self.out_box.bind("<<ComboboxSelected>>", lambda _e: self._touch())
+
+        self._label(dev, "Output 2 (virtual cable)", dim=True, size=9).grid(
+            row=5, column=0, sticky="w", padx=6
+        )
+        self.out2_box = ttk.Combobox(dev, state="readonly", width=46)
+        self.out2_box.grid(row=6, column=0, padx=6, pady=(0, 6), sticky="ew")
+        self.out2_box.bind("<<ComboboxSelected>>", lambda _e: self._touch())
+
+        tk.Button(
+            dev,
+            text="⟳",
+            command=self.refresh_devices,
+            bg=PANEL,
+            fg=ACCENT,
+            relief="flat",
+            font=("Segoe UI", 12, "bold"),
+            activebackground=PANEL,
+            activeforeground=FG,
+            cursor="hand2",
+        ).grid(row=2, column=1, rowspan=5, padx=6)
+        dev.columnconfigure(0, weight=1)
+
+        act = tk.Frame(inner, bg=PANEL)
+        act.pack(fill="x", pady=(0, 6), padx=2, ipadx=10, ipady=8)
+        tk.Button(
+            act,
+            text="Reset Current Voice",
+            command=self.reset_mode,
+            bg=PANEL_ALT,
+            fg=FG,
+            relief="flat",
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            act,
+            text="Reset All Voices",
+            command=self.reset_all,
+            bg=PANEL_ALT,
+            fg=FG,
+            relief="flat",
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        self.save_status_lbl = self._label(
+            inner, f"Auto-saving to {SETTINGS_FILE.name}", dim=True, size=8
+        )
+        self.save_status_lbl.pack(anchor="w", padx=4, pady=(2, 4))
+
+    def _switch_window_tab(self, tab_name: str):
+        self._active_tab = tab_name
+        self.voice_page.pack_forget()
+        self.settings_page.pack_forget()
+        if tab_name == "settings":
+            self.settings_page.pack(fill="both", expand=True)
+            self.settings_tab_btn.config(bg=ACCENT, fg="#000")
+            self.voice_tab_btn.config(bg=PANEL, fg=FG)
+            self.header_title.config(text="VOICE & OVERLAY SETTINGS")
+        else:
+            self.voice_page.pack(fill="both", expand=True)
+            self.voice_tab_btn.config(bg=ACCENT, fg="#000")
+            self.settings_tab_btn.config(bg=PANEL, fg=FG)
+            self.header_title.config(text=f"VOICE  •  {MODES[self.mode_var.get()]['title'].upper()}")
+
+    def _slider(self, parent, text, lo, hi, cmd, compact=False):
+        row = tk.Frame(parent, bg=parent["bg"])
+        row.pack(fill="x", padx=10, pady=0 if compact else 1)
+        self._label(row, text, dim=True, size=8 if compact else 9).pack(anchor="w")
+        s = tk.Scale(
+            row,
+            from_=lo,
+            to=hi,
+            orient="horizontal",
+            showvalue=True,
+            command=cmd,
+            bg=parent["bg"],
+            fg=ACCENT,
+            troughcolor=BG,
+            highlightthickness=0,
+            bd=0,
+            sliderrelief="flat",
+            activebackground=ACCENT,
+            resolution=1,
+        )
+        s.pack(fill="x")
+        return s
+
+    def _set_vol(self, v):
+        self.engine.volume = float(v)
+        self._touch()
+
+    def _set_vol2(self, v):
+        self.engine.volume2 = float(v)
+        self._touch()
+
+    def _set_gate(self, v):
+        self.engine.global_opts["noise_gate"] = float(v)
+        self._touch()
+
+    def _set_drive(self, v):
+        self._master_drive_pct = float(v)
+        self.engine.global_opts["master_drive"] = float(v) / 100.0
+        self._touch()
+
+    def _set_opacity(self, v):
+        self.overlay_opacity = float(v)
+        self._apply_overlay_settings(save=True)
+
+    def _on_overlay_toggle(self):
+        self.overlay_topmost = bool(self.topmost_var.get())
+        self.hide_from_capture = bool(self.capture_var.get())
+        self._apply_overlay_settings(save=True)
+
+    def _apply_hotkey_setting(self):
+        self.toggle_hotkey_str = self.hotkey_entry.get().strip() or "numpad 2"
+        self._bind_hotkeys()
+        self._touch()
+        if hasattr(self, "save_status_lbl"):
+            self.save_status_lbl.config(
+                text=f"Window toggle key set to '{self.toggle_hotkey_str}'", fg=ACCENT
+            )
+
+    # ---------- modes & presets ----------
+    def _set_mode(self, mode):
+        if mode not in MODES:
+            return
+        self.mode_var.set(mode)
+        self._select_mode()
+        if self._active_tab == "voice":
+            self.header_title.config(text=f"VOICE  •  {MODES[mode]['title'].upper()}")
+
+    def _select_mode(self):
+        m = self.mode_var.get()
+        for key, btn in self.mode_btns.items():
+            if key == m:
+                btn.config(bg=ACCENT, fg="#000")
+            else:
+                btn.config(bg=PANEL, fg=FG)
+        for key, btn in self.voice_menu_btns.items():
+            if key == m:
+                btn.config(bg=ACCENT, fg="#000")
+            else:
+                btn.config(bg=PANEL_ALT, fg=FG)
+        self.engine.cfg = (m, self.values[m])
+        if self.engine.voice is not None:
+            self.engine.voice.reset()
+        self._build_mode_ui(m)
+        self._touch()
+
+    def _all_presets_for_mode(self, m: str) -> dict[str, dict[str, float]]:
+        merged = dict(MODES[m]["presets"])
+        merged.update(self.custom_presets.get(m, {}))
+        return merged
+
+    def _build_mode_ui(self, m):
+        info = MODES[m]
+        for w in self.mode_frame.winfo_children():
+            w.destroy()
+        self.sliders = {}
+        self._label(self.mode_frame, info["blurb"], dim=True, size=8).pack(
+            anchor="w", padx=10, pady=(6, 2)
+        )
+
+        if m == "media_vocoder":
+            up_row = tk.Frame(self.mode_frame, bg=BG)
+            up_row.pack(fill="x", padx=10, pady=(2, 6), ipadx=8, ipady=6)
+            tk.Button(
+                up_row,
+                text="Upload Audio / Video",
+                command=self.upload_media_file,
+                bg=ACCENT,
+                fg="#000",
+                relief="flat",
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+                cursor="hand2",
+            ).pack(side="left")
+            self.media_info_lbl = tk.Label(
+                up_row,
+                text=self.media_status_text,
+                bg=BG,
+                fg=ACCENT if self.engine.media_path else DIM,
+                font=("Segoe UI", 8),
+                anchor="w",
+            )
+            self.media_info_lbl.pack(side="left", padx=(8, 0), fill="x", expand=True)
+
+        pre = tk.Frame(self.mode_frame, bg=PANEL)
+        pre.pack(fill="x", padx=10, pady=(2, 4))
+        for name in self._all_presets_for_mode(m):
+            tk.Button(
+                pre,
+                text=name,
+                command=lambda n=name: self.apply_preset(n),
+                bg=BG,
+                fg=FG,
+                relief="flat",
+                padx=7,
+                pady=2,
+                font=("Segoe UI", 8),
+                activebackground=ACCENT,
+                activeforeground="#000",
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 4), pady=2)
+
+        tk.Button(
+            pre,
+            text="+ Save Preset",
+            command=self.save_custom_preset,
+            bg=ACCENT_SOFT,
+            fg=ACCENT,
+            relief="flat",
+            padx=7,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right", pady=2)
+
+        vals = self.values[m]
+        for key, label, lo, hi in info["sliders"]:
+            def cmd(v, k=key, d=vals):
+                d[k] = float(v)
+                self._touch()
+
+            s = self._slider(self.mode_frame, label, lo, hi, cmd, compact=True)
+            s.set(vals.get(key, info["defaults"][key]))
+            self.sliders[key] = s
+
+    def apply_preset(self, name):
+        m = self.mode_var.get()
+        preset_map = self._all_presets_for_mode(m)
+        if name not in preset_map:
+            return
+        for key, val in preset_map[name].items():
+            self.values[m][key] = float(val)
+            if key in self.sliders:
+                self.sliders[key].set(val)
+        self._touch()
+
+    def save_custom_preset(self):
+        m = self.mode_var.get()
+        name = simpledialog.askstring(
+            "Save Custom Preset",
+            f"Preset name for {MODES[m]['title']}:",
+            parent=self,
+        )
+        if not name:
+            return
+        clean = name.strip()
+        if not clean:
+            return
+        self.custom_presets.setdefault(m, {})[clean] = {
+            k: float(self.values[m].get(k, MODES[m]["defaults"][k]))
+            for k, _lbl, _lo, _hi in MODES[m]["sliders"]
+        }
+        self._build_mode_ui(m)
+        self._touch()
+
+    def reset_mode(self):
+        m = self.mode_var.get()
+        self.values[m].clear()
+        self.values[m].update(MODES[m]["defaults"])
+        self._build_mode_ui(m)
+        self._touch()
+
+    def reset_all(self):
+        for m in MODE_ORDER:
+            self.values[m].clear()
+            self.values[m].update(MODES[m]["defaults"])
+        self._build_mode_ui(self.mode_var.get())
+        self._touch()
+
+    # ---- devices ----
+    def refresh_devices(self):
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
+        apis = [a["name"] for a in sd.query_hostapis()]
+        self.in_map, self.out_map = {}, {}
+        for i, d in enumerate(sd.query_devices()):
+            api = apis[d["hostapi"]]
+            if "WDM-KS" in api:
+                continue
+            label = f"{i}: {d['name']}  [{api}]"
+            if d["max_input_channels"] > 0:
+                self.in_map[label] = i
+            if d["max_output_channels"] > 0:
+                self.out_map[label] = i
+        self.in_box["values"] = list(self.in_map)
+        self.out_box["values"] = list(self.out_map)
+        self.out2_box["values"] = [NONE_LABEL] + list(self.out_map)
+
+        if self._saved_out2_label in self.out2_box["values"]:
+            self.out2_box.set(self._saved_out2_label)
+        elif self.out2_box.get() not in self.out2_box["values"]:
+            self.out2_box.set(NONE_LABEL)
+
+        try:
+            din, dout = sd.default.device
+        except Exception:
+            din = dout = None
+
+        for box, mp, default, saved_label in (
+            (self.in_box, self.in_map, din, self._saved_in_label),
+            (self.out_box, self.out_map, dout, self._saved_out1_label),
+        ):
+            if saved_label in mp:
+                box.set(saved_label)
+                continue
+            pick = next((k for k, v in mp.items() if v == default), None)
+            if pick is None and mp:
+                pick = next(iter(mp))
+            if pick:
+                box.set(pick)
+
+    # ---- run ----
+    def toggle(self):
+        if self.engine.running:
+            self.engine.stop()
+            self._ui_state(False)
+            return
+        try:
+            out2 = self.out2_box.get()
+            out2_dev = None if out2 in ("", NONE_LABEL) else self.out_map[out2]
+            self.engine.start(
+                self.in_map[self.in_box.get()],
+                self.out_map[self.out_box.get()],
+                out2_dev,
+            )
+            self._ui_state(True)
+            self._touch()
+        except Exception as e:
+            messagebox.showerror(
+                "Audio error",
+                f"Couldn't open the audio devices.\n\n{e}\n\n"
+                "Try a different device or host API (MME works most often).",
+            )
+
+    def _ui_state(self, on):
+        self.start_btn.config(
+            text="STOP" if on else "START", bg=WARN if on else ACCENT
+        )
+        self.status.config(
+            text="● live" if on else "● stopped", fg=ACCENT if on else DIM
+        )
+
+    def _tick(self):
+        w = self.meter.winfo_width()
+        self.meter.delete("all")
+        lvl = min(1.0, self.engine.level * 6)
+        color = ACCENT if lvl < 0.75 else WARN
+        self.meter.create_rectangle(0, 0, int(w * lvl), 12, fill=color, width=0)
+        self._tick_job = self.after(40, self._tick)
+
+    def _close(self):
+        if _kb is not None:
+            if self._key_hook is not None:
+                try:
+                    _kb.unhook(self._key_hook)
+                except Exception:
+                    pass
+            if self._custom_hotkey_hook is not None:
+                try:
+                    _kb.remove_hotkey(self._custom_hotkey_hook)
+                except Exception:
+                    pass
+        for job in (self._save_job, self._tick_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+        self._save()
+        self.engine.stop()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
